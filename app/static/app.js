@@ -44,6 +44,7 @@ function layerStateLabel(state) {
     copying: "复制中",
     paused: "已暂停",
     finalizing: "校验中",
+    cleaning: "清理中",
     absent: "未缓存",
   }[state] || state;
 }
@@ -255,7 +256,7 @@ function renderImages(snapshot) {
 function renderActiveLayers(snapshot) {
   const container = $("#active-layers");
   const active = snapshot.layers.filter((l) =>
-    ["copying", "paused", "finalizing"].includes(l.state)
+    ["copying", "paused", "finalizing", "cleaning"].includes(l.state)
   );
   container.innerHTML = "";
   if (!active.length) {
@@ -294,7 +295,14 @@ function renderActiveLayers(snapshot) {
     const controls = document.createElement("div");
     controls.className = "layer-controls";
 
-    if (layer.state === "paused") {
+    if (layer.state === "cleaning" || layer.state === "finalizing") {
+      const note = document.createElement("span");
+      note.className = "muted";
+      note.textContent = layer.state === "cleaning"
+        ? "正在删除旧临时文件，删除前仍占用预留空间"
+        : "正在校验，即将发布";
+      controls.appendChild(note);
+    } else if (layer.state === "paused") {
       const resume = document.createElement("button");
       resume.className = "primary";
       resume.textContent = "放行继续";

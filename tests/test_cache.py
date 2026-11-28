@@ -24,7 +24,7 @@ def settle(manager, timeout=10.0):
     """Wait for all background copies to finish."""
     return wait_until(
         lambda: all(
-            layer["state"] not in ("copying", "finalizing")
+            layer["state"] not in ("copying", "finalizing", "cleaning")
             for layer in manager.state()["layers"]
         ),
         timeout=timeout,
@@ -176,6 +176,187 @@ def test_cancel_last_order_stops_copy_and_removes_temp(build):
     assert state["quota"]["accounted_bytes"] == 0
     assert layer_state(manager, base.digest)["state"] == "absent"
     assert order_state(manager, o1["id"])["status"] == "cancelled"
+
+
+def test_repull_after_cancel_completes(build):
+    """Fast path: cancel, wait for cleanup, then re-pull the same image."""
+    manager, catalog = build(
+        {"base": (200_000, 1)},
+        {"a": ["base"]},
+        quota=10_000_000,
+        chunk=1024,
+        delay_ms=2,
+    )
+    base = catalog.layers["base"]
+    o1 = manager.request_pull("a")
+    wait_until(lambda: layer_state(manager, base.digest)["bytes_done"] > 0)
+    manager.cancel_order(o1["id"])
+    o2 = manager.request_pull("a")
+    settle(manager)
+    assert order_state(manager, o1["id"])["status"] == "cancelled"
+    assert order_state(manager, o2["id"])["status"] == "ready"
+    assert image_state(manager, "a")["complete"] is True
+
+
+def test_repull_during_cleanup_waits_then_completes(build):
+    """Re-pull while the old temp file is still being deleted.
+
+    The new request must wait for the cleanup, then copy the layer again;
+    before the fix it attached to the dying job and stayed "pulling"
+    forever with no task copying the layer.
+    """
+    import threading
+    import time
+
+    manager, catalog = build(
+        {"base": (300_000, 1)},
+        {"a": ["base"]},
+        quota=10_000_000,
+        chunk=1024,
+        delay_ms=5,
+        cleanup_ms=800,
+    )
+    base = catalog.layers["base"]
+    o1 = manager.request_pull("a")
+    wait_until(lambda: layer_state(manager, base.digest)["bytes_done"] > 0)
+
+    # cancel_order blocks until the (slowed) cleanup is done; run it aside.
+    cancel_thread = threading.Thread(target=manager.cancel_order, args=(o1["id"],))
+    cancel_thread.start()
+    wait_until(lambda: layer_state(manager, base.digest)["state"] == "cleaning")
+
+    # The old reservation is still held while the temp file is deleted.
+    assert manager.state()["quota"]["reserved_bytes"] == base.size_bytes
+
+    result = {}
+
+    def repull():
+        result["order"] = manager.request_pull("a")
+
+    pull_thread = threading.Thread(target=repull)
+    pull_thread.start()
+    # While the cleanup runs the re-pull is still waiting, not accepted.
+    time.sleep(0.2)
+    assert pull_thread.is_alive()
+    assert layer_state(manager, base.digest)["state"] == "cleaning"
+
+    cancel_thread.join(timeout=10)
+    pull_thread.join(timeout=10)
+    assert not pull_thread.is_alive()
+    settle(manager)
+
+    o2 = result["order"]
+    assert order_state(manager, o1["id"])["status"] == "cancelled"
+    assert order_state(manager, o2["id"])["status"] == "ready"
+    assert image_state(manager, "a")["complete"] is True
+    # Exactly one copy on disk and accounting matches it.
+    assert len(list(manager.layers_dir.glob("*.layer"))) == 1
+    assert not list(manager.tmp_dir.glob("*.part"))
+    state = manager.state()
+    assert state["quota"]["accounted_bytes"] == base.size_bytes
+    assert state["quota"]["reserved_bytes"] == 0
+
+
+def test_repull_shared_layer_from_other_image_during_cleanup(build):
+    """An image sharing the cleaning layer can also be re-pulled once."""
+    import threading
+
+    manager, catalog = build(
+        {"base": (300_000, 1), "web": (300_000, 2)},
+        {"a": ["base", "web"], "b": ["base"]},
+        quota=10_000_000,
+        chunk=1024,
+        delay_ms=5,
+        cleanup_ms=800,
+    )
+    base = catalog.layers["base"]
+    o1 = manager.request_pull("a")
+    wait_until(lambda: layer_state(manager, base.digest)["bytes_done"] > 0)
+    cancel_thread = threading.Thread(target=manager.cancel_order, args=(o1["id"],))
+    cancel_thread.start()
+    wait_until(lambda: layer_state(manager, base.digest)["state"] == "cleaning")
+
+    result = {}
+    pull_thread = threading.Thread(
+        target=lambda: result.setdefault("order", manager.request_pull("b"))
+    )
+    pull_thread.start()
+    cancel_thread.join(timeout=10)
+    pull_thread.join(timeout=10)
+    settle(manager)
+
+    assert order_state(manager, o1["id"])["status"] == "cancelled"
+    assert order_state(manager, result["order"]["id"])["status"] == "ready"
+    assert image_state(manager, "b")["complete"] is True
+    # web was never fetched by anyone else, so a stays incomplete.
+    assert image_state(manager, "a")["complete"] is False
+
+
+def test_pull_not_needing_cleaning_layer_is_accepted_immediately(build):
+    """Pulls that do not need the cleaning layer never wait for it."""
+    import threading
+
+    manager, catalog = build(
+        {"x": (300_000, 1), "y": (300_000, 2)},
+        {"one": ["x"], "two": ["y"]},
+        quota=10_000_000,
+        chunk=1024,
+        delay_ms=5,
+        cleanup_ms=800,
+    )
+    x = catalog.layers["x"]
+    o1 = manager.request_pull("one")
+    wait_until(lambda: layer_state(manager, x.digest)["bytes_done"] > 0)
+    cancel_thread = threading.Thread(target=manager.cancel_order, args=(o1["id"],))
+    cancel_thread.start()
+    wait_until(lambda: layer_state(manager, x.digest)["state"] == "cleaning")
+
+    # This pull needs only layer y: accepted without blocking on x's cleanup.
+    o2 = manager.request_pull("two")
+    assert o2["status"] == "pulling"
+    assert layer_state(manager, x.digest)["state"] == "cleaning"
+
+    cancel_thread.join(timeout=10)
+    settle(manager)
+    assert order_state(manager, o2["id"])["status"] == "ready"
+    assert image_state(manager, "two")["complete"] is True
+
+
+def test_old_reservation_counts_until_cleanup_done(build):
+    """The dying copy's reservation still counts; rejects when it won't fit."""
+    import threading
+
+    manager, catalog = build(
+        {"base": (300_000, 1), "extra": (250_000, 2)},
+        {"a": ["base"], "b": ["extra"]},
+        quota=400_000,
+        chunk=1024,
+        delay_ms=5,
+        cleanup_ms=800,
+    )
+    base = catalog.layers["base"]
+    o1 = manager.request_pull("a")
+    wait_until(lambda: layer_state(manager, base.digest)["bytes_done"] > 0)
+    cancel_thread = threading.Thread(target=manager.cancel_order, args=(o1["id"],))
+    cancel_thread.start()
+    wait_until(lambda: layer_state(manager, base.digest)["state"] == "cleaning")
+
+    # 300_000 still reserved by the cleaning job; b needs 250_000 more and
+    # 550_000 > 400_000 with nothing reclaimable: clear rejection, cache kept.
+    assert manager.state()["quota"]["accounted_bytes"] == 300_000
+    with pytest.raises(PullRejected):
+        manager.request_pull("b")
+    assert layer_state(manager, base.digest)["state"] == "cleaning"
+    assert manager.state()["quota"]["accounted_bytes"] == 300_000
+
+    cancel_thread.join(timeout=10)
+    wait_until(lambda: layer_state(manager, base.digest)["state"] == "absent")
+    assert manager.state()["quota"]["accounted_bytes"] == 0
+
+    # Once cleanup released the reservation the same pull fits.
+    o2 = manager.request_pull("b")
+    settle(manager)
+    assert order_state(manager, o2["id"])["status"] == "ready"
 
 
 def test_pause_after_partial_write_then_resume(build):

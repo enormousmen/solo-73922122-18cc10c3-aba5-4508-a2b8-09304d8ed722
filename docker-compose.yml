@@ -15,6 +15,9 @@ services:
       CACHE_CATALOG: /app/catalog/catalog.yaml
       COPY_CHUNK_BYTES: "${COPY_CHUNK_BYTES:-512KiB}"
       COPY_DELAY_MS: "${COPY_DELAY_MS:-40}"
+      # Optional: slow down temp-file cleanup after a cancel/failure, so the
+      # cancel-then-repull window is easy to watch from two browser tabs.
+      CACHE_CLEANUP_DELAY_MS: "${CACHE_CLEANUP_DELAY_MS:-0}"
       MAX_ORDERS: "${MAX_ORDERS:-30}"
     volumes:
       # Cache payloads live outside the container so restarts keep layers.

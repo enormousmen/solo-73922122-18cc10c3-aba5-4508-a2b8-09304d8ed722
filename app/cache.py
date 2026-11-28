@@ -16,6 +16,11 @@ Design notes
 * Every active pull holds a reference on each layer it still needs.  A layer
   copy is cancelled only when its last reference disappears.  Space is
   released only after the partial temp file has been deleted.
+* A pull that needs a layer whose previous copy is still cleaning up its
+  temp file waits for that cleanup to finish.  The old reservation keeps
+  counting until the temp file is gone, and only then is a fresh copy
+  started — the new pull never attaches to a copy that is being torn down.
+  Pulls that do not need such a layer never wait.
 """
 
 from __future__ import annotations
@@ -24,6 +29,7 @@ import hashlib
 import json
 import os
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -92,7 +98,7 @@ class LayerJob:
         self.spec = spec
         self.temp_path = temp_path
         self.final_path = final_path
-        self.state = "copying"  # copying | paused | finalizing
+        self.state = "copying"  # copying | paused | finalizing | cleaning
         self.bytes_done = 0
         self.stop_requested = False
         self.paused = False
@@ -102,6 +108,10 @@ class LayerJob:
         # Set once the copy commits to verification + rename.  After this the
         # job can no longer be aborted, so accounting cannot diverge from disk.
         self.finalizing = False
+        # Set once the copy is doomed (cancelled or failed) and enters
+        # temp-file cleanup.  New pulls must wait for the cleanup to finish
+        # instead of attaching to this job — it will never publish the layer.
+        self.tearing_down = False
         self.stop_event = threading.Event()
         self.done = threading.Event()
         self.hasher = hashlib.sha256()
@@ -287,6 +297,7 @@ class CacheManager:
                 "config": {
                     "chunk_bytes": self.settings.chunk_bytes,
                     "delay_ms": self.settings.delay_ms,
+                    "cleanup_delay_ms": self.settings.cleanup_delay_ms,
                     "data_dir": str(self.data_dir),
                 },
                 "totals": {
@@ -295,7 +306,7 @@ class CacheManager:
                     "layers": len(layers),
                     "complete_layers": sum(1 for layer in layers if layer["state"] == "complete"),
                     "in_progress_layers": sum(
-                        1 for layer in layers if layer["state"] in ("copying", "paused", "finalizing")
+                        1 for layer in layers if layer["state"] in ("copying", "paused", "finalizing", "cleaning")
                     ),
                     "active_orders": sum(1 for order in orders if order["status"] == "pulling"),
                 },
@@ -433,6 +444,11 @@ class CacheManager:
             if image is None:
                 raise NotFound(f"未知镜像：{image_name}")
             digests = self._image_layer_digests(image)
+            # If a previous copy of a layer we need is still deleting its
+            # temp file, wait for that cleanup: the old reservation is held
+            # until the file is gone, and the layer may only be re-copied
+            # afterwards.  Layers not in this state never delay the pull.
+            self._wait_for_teardown_locked(digests)
 
             additional = sum(
                 self._layers[d].spec.size_bytes
@@ -595,6 +611,38 @@ class CacheManager:
     # ------------------------------------------------------------------
     # internals (called with lock held)
     # ------------------------------------------------------------------
+    def _wait_for_teardown_locked(self, digests: tuple[str, ...]) -> None:
+        """Wait until no needed layer has a copy being torn down.
+
+        A cancelled or failed copy keeps its reservation until its temp file
+        has been deleted; only then may the layer be reserved and copied
+        again.  Attaching to such a job would strand the new order in
+        "pulling" with no task copying the layer, so instead we wait on the
+        condition variable (releasing the lock) until the worker finishes
+        the cleanup and clears ``rt.job``.  The wait is scoped to the layers
+        this pull actually needs; other pulls are accepted immediately.
+        """
+        announced: set[str] = set()
+        while True:
+            pending = [
+                digest
+                for digest in digests
+                if (rt := self._layers[digest]).job is not None
+                and not rt.complete
+                and (rt.job.stop_requested or rt.job.tearing_down)
+            ]
+            if not pending:
+                return
+            for digest in pending:
+                if digest not in announced:
+                    announced.add(digest)
+                    self._log_locked(
+                        "info",
+                        f"层 {digest.split(':', 1)[1][:12]} 的旧临时文件仍在清理，"
+                        "本次拉取等待清理完成后再重新复制",
+                    )
+            self._cond.wait()
+
     def _start_job_locked(self, rt: LayerRuntime) -> LayerJob:
         digest = rt.spec.digest
         job = LayerJob(
@@ -770,7 +818,22 @@ class CacheManager:
             return
 
         # Failure / cancellation: the temp file must be gone before the
-        # reservation is released.
+        # reservation is released.  Mark the job as tearing down first so
+        # new pulls wait for the cleanup instead of attaching to a copy
+        # that will never publish the layer.
+        with self._lock:
+            job.tearing_down = True
+            job.paused = False
+            job.state = "cleaning"
+            if self.settings.cleanup_delay_ms:
+                self._log_locked(
+                    "info",
+                    f"层 {job.spec.digest.split(':', 1)[1][:12]} 临时文件清理中"
+                    f"（模拟清理延时 {self.settings.cleanup_delay_ms} ms）",
+                )
+            self._cond.notify_all()
+        if self.settings.cleanup_delay_ms:
+            time.sleep(self.settings.cleanup_delay_ms / 1000.0)
         try:
             os.unlink(job.temp_path)
         except FileNotFoundError:

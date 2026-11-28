@@ -43,6 +43,7 @@ def build(tmp_path: Path):
         quota: int | None = None,
         chunk: int = 64 * 1024,
         delay_ms: int = 0,
+        cleanup_ms: int = 0,
     ):
         sources = tmp_path / "sources"
         sources.mkdir(exist_ok=True)
@@ -72,6 +73,7 @@ def build(tmp_path: Path):
             catalog_path=tmp_path / "unused.yaml",
             chunk_bytes=chunk,
             delay_ms=delay_ms,
+            cleanup_delay_ms=cleanup_ms,
         )
         manager = CacheManager(catalog, settings)
         return manager, catalog

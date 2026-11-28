@@ -231,6 +231,7 @@ main {
 .layer-rows .layer-state.complete { background: var(--ok); }
 .layer-rows .layer-state.copying { background: var(--accent); }
 .layer-rows .layer-state.paused { background: var(--warn); }
+.layer-rows .layer-state.cleaning { background: var(--warn); }
 .layer-rows code {
   font-family: ui-monospace, "SF Mono", Menlo, monospace;
   color: #b7c4d8;

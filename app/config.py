@@ -64,6 +64,10 @@ class Settings:
     catalog_path: Path = Path("catalog/catalog.yaml")
     chunk_bytes: int = 256 * 1024
     delay_ms: int = 50
+    # Artificial delay before a cancelled/failed temp file is unlinked.
+    # Simulates slow cleanup of large partial layers; while it runs the old
+    # reservation is still held and re-pulls of the layer wait for it.
+    cleanup_delay_ms: int = 0
     default_pause_after_bytes: int | None = None
     # Limits how much order history the API returns, keeps the UI readable.
     max_orders: int = 30
@@ -73,6 +77,8 @@ class Settings:
             raise ValueError("chunk_bytes must be positive")
         if self.delay_ms < 0:
             raise ValueError("delay_ms must not be negative")
+        if self.cleanup_delay_ms < 0:
+            raise ValueError("cleanup_delay_ms must not be negative")
         if self.quota_bytes is not None and self.quota_bytes <= 0:
             raise ValueError("quota_bytes must be positive")
 
@@ -85,6 +91,7 @@ class Settings:
             catalog_path=Path(env.get("CACHE_CATALOG", "catalog/catalog.yaml")),
             chunk_bytes=parse_size(env.get("COPY_CHUNK_BYTES"), 256 * 1024) or 256 * 1024,
             delay_ms=int(env.get("COPY_DELAY_MS", "50")),
+            cleanup_delay_ms=int(env.get("CACHE_CLEANUP_DELAY_MS", "0")),
             default_pause_after_bytes=parse_size(env.get("COPY_AUTO_PAUSE_BYTES")),
             max_orders=int(env.get("MAX_ORDERS", "30")),
         )
